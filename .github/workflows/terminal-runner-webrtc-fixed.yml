@@ -58,7 +58,7 @@ jobs:
         run: |
           set -euo pipefail
           pacman -Syu --noconfirm
-          pacman -S --needed --noconfirm python python-pip python-virtualenv git curl ca-certificates sudo pkgconf ffmpeg xorg-server-xvfb xorg-xauth xorg-xhost xorg-xdpyinfo xorg-xwininfo xfce4 xfce4-terminal dbus pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils mesa mesa-utils vulkan-icd-loader vulkan-tools vulkan-swrast libx11 libxtst xclip
+          pacman -S --needed --noconfirm python python-pip python-virtualenv git curl ca-certificates sudo pkgconf ffmpeg xorg-server-xvfb xorg-xauth xorg-xhost xorg-xdpyinfo xorg-xwininfo xorg-xrandr xfce4 xfce4-terminal dbus pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils mesa mesa-utils vulkan-icd-loader vulkan-tools vulkan-swrast libx11 libxtst xclip
           python -m venv /opt/webrtc-venv
           /opt/webrtc-venv/bin/pip install --upgrade pip wheel
           /opt/webrtc-venv/bin/pip install --only-binary=:all: -r runner/requirements-webrtc.txt
@@ -180,6 +180,24 @@ jobs:
           pgrep -x xfce4-session >/dev/null
           pgrep -x xfwm4 >/dev/null
 
+          # xfsettingsd may restore its fallback 1280x1024 mode when XFCE starts.
+          # Re-apply the requested Xvfb framebuffer after the desktop session is ready.
+          EXPECTED_RESOLUTION="${WEBRTC_WIDTH}x${WEBRTC_HEIGHT}"
+          echo "=== RandR modes after XFCE startup ==="
+          xrandr --display "$DISPLAY" --query
+          xrandr --display "$DISPLAY" --fb "$EXPECTED_RESOLUTION"
+          sleep 1
+
+          ACTUAL_RESOLUTION="$(xdpyinfo -display "$DISPLAY" | awk '/dimensions:/ { resolution = $2 } END { if (resolution != "") print resolution }')"
+          echo "XFCE framebuffer target: $EXPECTED_RESOLUTION"
+          echo "XFCE framebuffer actual: $ACTUAL_RESOLUTION"
+          if [[ "$ACTUAL_RESOLUTION" != "$EXPECTED_RESOLUTION" ]]; then
+            echo "Failed to restore requested X11 framebuffer after XFCE startup."
+            xrandr --display "$DISPLAY" --query || true
+            cat /tmp/xfce.log || true
+            exit 1
+          fi
+
       - name: Preflight X11 capture and desktop rendering
         shell: bash
         run: |
@@ -213,6 +231,8 @@ jobs:
           [[ "$ACTUAL_RESOLUTION" == "$EXPECTED_RESOLUTION" ]] || fail "X11 geometry mismatch: expected $EXPECTED_RESOLUTION, got ${ACTUAL_RESOLUTION:-unavailable}."
           xwininfo -display "$DISPLAY" -root -tree >> "$DIAG/x11.txt" 2>&1 || fail 'X11 root window inspection failed.'
 
+          echo '=== RandR ===' | tee -a "$DIAG/x11.txt"
+          xrandr --display "$DISPLAY" --query >> "$DIAG/x11.txt" 2>&1 || fail 'RandR query failed.'
           echo '=== XFCE processes ===' | tee -a "$DIAG/x11.txt"
           pgrep -a -f 'xfce4-session|xfwm4|xfdesktop|xfsettingsd' >> "$DIAG/x11.txt" 2>&1 || true
           pgrep -x xfce4-session >/dev/null || fail 'xfce4-session is not running.'
