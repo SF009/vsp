@@ -75,7 +75,7 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/0"
           echo "STREAM_UID=0" >> "$GITHUB_ENV"
           echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
-          export DISPLAY=:99 XAUTHORITY=/tmp/webrtc.Xauthority
+          export XAUTHORITY=/tmp/webrtc.Xauthority
           export WEBRTC_WIDTH="${{ inputs.width || '1920' }}" WEBRTC_HEIGHT="${{ inputs.height || '1080' }}"
           echo "WEBRTC_WIDTH=$WEBRTC_WIDTH" >> "$GITHUB_ENV"
           echo "WEBRTC_HEIGHT=$WEBRTC_HEIGHT" >> "$GITHUB_ENV"
@@ -94,12 +94,63 @@ jobs:
 
           touch "$XAUTHORITY"
           chmod 600 "$XAUTHORITY"
-          Xvfb "$DISPLAY" -screen 0 "${WEBRTC_WIDTH}x${WEBRTC_HEIGHT}x24" -ac +extension GLX +extension RANDR +extension MIT-SHM > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          # Allocate an unused X display instead of relying on a fixed display number.
+          # -displayfd reports the display only after Xvfb has successfully claimed it.
+          XVFB_DISPLAY_FILE="$RUNNER_TEMP/xvfb.display"
+          XVFB_LOG="$RUNNER_TEMP/xvfb.log"
+          rm -f "$XVFB_DISPLAY_FILE"
+
+          Xvfb -displayfd 3 \
+            -screen 0 "${WEBRTC_WIDTH}x${WEBRTC_HEIGHT}x24" \
+            -nolisten tcp -ac \
+            +extension GLX +extension RANDR +extension MIT-SHM \
+            3>"$XVFB_DISPLAY_FILE" >"$XVFB_LOG" 2>&1 &
+          XVFB_PID=$!
+          echo "$XVFB_PID" > "$RUNNER_TEMP/xvfb.pid"
+
+          # Wait for Xvfb to claim a display and publish its number.
           for _ in $(seq 1 30); do
-            xdpyinfo -display "$DISPLAY" >/dev/null 2>&1 && break
+            if ! kill -0 "$XVFB_PID" 2>/dev/null; then
+              echo "Xvfb exited during startup."
+              cat "$XVFB_LOG"
+              exit 1
+            fi
+            [[ -s "$XVFB_DISPLAY_FILE" ]] && break
             sleep 1
           done
+
+          if [[ ! -s "$XVFB_DISPLAY_FILE" ]]; then
+            echo "Xvfb did not publish a display number."
+            cat "$XVFB_LOG"
+            exit 1
+          fi
+
+          DISPLAY_NUMBER="$(tr -d '[:space:]' < "$XVFB_DISPLAY_FILE")"
+          if [[ ! "$DISPLAY_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "Invalid Xvfb display number: $DISPLAY_NUMBER"
+            cat "$XVFB_LOG"
+            exit 1
+          fi
+
+          export DISPLAY=":$DISPLAY_NUMBER"
+          echo "DISPLAY=$DISPLAY" >> "$GITHUB_ENV"
+
+          # Verify that this is the newly allocated Xvfb with the requested geometry.
           xdpyinfo -display "$DISPLAY" >/dev/null
+          ACTUAL_RESOLUTION="$(xdpyinfo -display "$DISPLAY" | awk '/dimensions:/ { print $2; exit }')"
+          EXPECTED_RESOLUTION="${WEBRTC_WIDTH}x${WEBRTC_HEIGHT}"
+
+          echo "Xvfb PID: $XVFB_PID"
+          echo "Selected DISPLAY: $DISPLAY"
+          echo "Expected resolution: $EXPECTED_RESOLUTION"
+          echo "Actual resolution: $ACTUAL_RESOLUTION"
+
+          if [[ "$ACTUAL_RESOLUTION" != "$EXPECTED_RESOLUTION" ]]; then
+            echo "X11 resolution mismatch."
+            cat "$XVFB_LOG"
+            exit 1
+          fi
+
           xhost +local: >/dev/null
           install -d -m 700 "$XDG_RUNTIME_DIR"
           export XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"
@@ -133,7 +184,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export DISPLAY=:99 XAUTHORITY=/tmp/webrtc.Xauthority
+          export DISPLAY="${DISPLAY:?DISPLAY was not propagated from Xvfb startup}" XAUTHORITY=/tmp/webrtc.Xauthority
           export XDG_RUNTIME_DIR="/run/user/$STREAM_UID"
           export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
           DIAG="$RUNNER_TEMP/webrtc-preflight"
@@ -155,6 +206,11 @@ jobs:
 
           echo '=== X11 ===' | tee "$DIAG/x11.txt"
           xdpyinfo -display "$DISPLAY" >> "$DIAG/x11.txt" 2>&1 || fail 'Xvfb/X11 is not responding.'
+          ACTUAL_RESOLUTION="$(xdpyinfo -display "$DISPLAY" 2>/dev/null | awk '/dimensions:/ { print $2; exit }')"
+          EXPECTED_RESOLUTION="${WEBRTC_WIDTH}x${WEBRTC_HEIGHT}"
+          echo "Expected resolution: $EXPECTED_RESOLUTION" | tee -a "$DIAG/x11.txt"
+          echo "Actual resolution: ${ACTUAL_RESOLUTION:-unavailable}" | tee -a "$DIAG/x11.txt"
+          [[ "$ACTUAL_RESOLUTION" == "$EXPECTED_RESOLUTION" ]] || fail "X11 geometry mismatch: expected $EXPECTED_RESOLUTION, got ${ACTUAL_RESOLUTION:-unavailable}."
           xwininfo -display "$DISPLAY" -root -tree >> "$DIAG/x11.txt" 2>&1 || fail 'X11 root window inspection failed.'
 
           echo '=== XFCE processes ===' | tee -a "$DIAG/x11.txt"
@@ -164,7 +220,7 @@ jobs:
 
           env DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
             xfce4-terminal --title='WEBRTC PREFLIGHT - ROOT X11 CAPTURE OK' --geometry=90x20+120+100 \
-            --command="bash -lc 'printf \"WEBRTC PREFLIGHT\\n\\nX11 capture test: OK\\n1920x1080\\nDISPLAY=$DISPLAY\\n\"; sleep 15'" \
+            --command="bash -lc 'printf \"WEBRTC PREFLIGHT\\n\\nX11 capture test: OK\\n${WEBRTC_WIDTH}x${WEBRTC_HEIGHT}\\nDISPLAY=$DISPLAY\\n\"; sleep 15'" \
             > "$DIAG/preflight-terminal.log" 2>&1 &
           sleep 3
 
@@ -243,7 +299,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$WEBRTC_PASSWORD" || { echo 'Missing repository secret: WEBRTC_PASSWORD'; exit 1; }
-          export DISPLAY=:99 XAUTHORITY=/tmp/webrtc.Xauthority
+          export DISPLAY="${DISPLAY:?DISPLAY was not propagated from Xvfb startup}" XAUTHORITY=/tmp/webrtc.Xauthority
           export XDG_RUNTIME_DIR="/run/user/$STREAM_UID"
           export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
           export PULSE_SOURCE="webrtc_sink.monitor"
