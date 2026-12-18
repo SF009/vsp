@@ -377,10 +377,13 @@ jobs:
 
           READY=0
           LAST_ERROR=''
-          for attempt in $(seq 1 90); do
-            echo "[Cloudflare] readiness attempt $attempt/90 (up to 180 seconds)"
+          DEADLINE=$((SECONDS + 180))
+          ATTEMPT=0
+          while (( SECONDS < DEADLINE )); do
+            ATTEMPT=$((ATTEMPT + 1))
+            echo "[Cloudflare] readiness attempt $ATTEMPT (180-second deadline; $((DEADLINE - SECONDS))s remaining)"
             LOCAL_IPS="$(getent ahostsv4 "$HOST" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd, - || true)"
-            echo "[DNS] runner resolver A: \${LOCAL_IPS:-not resolved yet}"
+            echo "[DNS] runner resolver A: ${LOCAL_IPS:-not resolved yet}"
 
             # Preserve DoH response codes and errors; an empty result must not
             # hide whether the resolver returned NXDOMAIN or the HTTPS request failed.
@@ -393,8 +396,8 @@ jobs:
             GOOGLE_DOH_RCODE="$(python3 -c 'import json; print(json.load(open("/tmp/google-doh.json")).get("Status","invalid"))' 2>/dev/null || echo invalid)"
             CF_IPS="$(python3 -c 'import json; d=json.load(open("/tmp/cloudflare-doh.json")); print(",".join(sorted({a["data"] for a in d.get("Answer",[]) if a.get("type")==1 and a.get("data")})))' 2>/dev/null || true)"
             GOOGLE_IPS="$(python3 -c 'import json; d=json.load(open("/tmp/google-doh.json")); print(",".join(sorted({a["data"] for a in d.get("Answer",[]) if a.get("type")==1 and a.get("data")})))' 2>/dev/null || true)"
-            echo "[DNS] Cloudflare DoH HTTP=$CF_DOH_HTTP rcode=$CF_DOH_RCODE A=\${CF_IPS:-none}"
-            echo "[DNS] Google DoH HTTP=$GOOGLE_DOH_HTTP rcode=$GOOGLE_DOH_RCODE A=\${GOOGLE_IPS:-none}"
+            echo "[DNS] Cloudflare DoH HTTP=$CF_DOH_HTTP rcode=$CF_DOH_RCODE A=${CF_IPS:-none}"
+            echo "[DNS] Google DoH HTTP=$GOOGLE_DOH_HTTP rcode=$GOOGLE_DOH_RCODE A=${GOOGLE_IPS:-none}"
             if [ "$CF_DOH_HTTP" != "200" ]; then echo "[DNS] Cloudflare DoH error: $(cat /tmp/cloudflare-doh.err 2>/dev/null || true)"; fi
             if [ "$GOOGLE_DOH_HTTP" != "200" ]; then echo "[DNS] Google DoH error: $(cat /tmp/google-doh.err 2>/dev/null || true)"; fi
 
@@ -405,15 +408,15 @@ jobs:
               break
             fi
             LAST_ERROR="$(cat /tmp/public-health.err 2>/dev/null || true)"
-            echo "[HTTP] normal DNS + HTTPS: not ready (\${LAST_ERROR:-unknown error})"
+            echo "[HTTP] normal DNS + HTTPS: not ready (${LAST_ERROR:-unknown error})"
 
             TEST_IP=''
             if [ -n "$LOCAL_IPS" ]; then
-              TEST_IP="\${LOCAL_IPS%%,*}"
+              TEST_IP="${LOCAL_IPS%%,*}"
             elif [ -n "$CF_IPS" ]; then
-              TEST_IP="\${CF_IPS%%,*}"
+              TEST_IP="${CF_IPS%%,*}"
             elif [ -n "$GOOGLE_IPS" ]; then
-              TEST_IP="\${GOOGLE_IPS%%,*}"
+              TEST_IP="${GOOGLE_IPS%%,*}"
             fi
             if [ -n "$TEST_IP" ]; then
               if curl -fsS --max-time 10 --resolve "$HOST:443:$TEST_IP" "$URL/healthz" >/tmp/public-health-forced.json 2>/tmp/public-health-forced.err; then
@@ -430,7 +433,7 @@ jobs:
             sleep 2
           done
 
-          [ "$READY" -eq 1 ] || { echo "Public Quick Tunnel readiness failed after 180 seconds: \${LAST_ERROR:-unknown error}"; cat "$CLOUDFLARED_LOG"; exit 1; }
+          [ "$READY" -eq 1 ] || { echo "Public Quick Tunnel readiness failed after 180 seconds: ${LAST_ERROR:-unknown error}"; cat "$CLOUDFLARED_LOG"; exit 1; }
 
           echo "[Stream] Browser page: https://icy-person.github.io/terminal/stream.html?endpoint=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]+"/webrtc",safe=""))' "$URL")"
           echo "[Stream] TURN configured: $([ -n "$WEBRTC_TURN_URL" ] && echo yes || echo no)"
