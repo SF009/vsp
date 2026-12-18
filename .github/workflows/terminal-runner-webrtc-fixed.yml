@@ -1,0 +1,356 @@
+name: GitHub Hosted WebRTC Game Stream (Fixed Password)
+
+on:
+  workflow_dispatch:
+    inputs:
+      fps:
+        description: Capture FPS — 30 for watching, 45-60 for gaming
+        required: true
+        default: '30'
+        type: choice
+        options: ['30', '45', '60']
+      bitrate:
+        description: Target video bitrate in bits/s
+        required: true
+        default: '6000000'
+        type: string
+      width:
+        description: Capture width in pixels (also the Xvfb screen width)
+        required: true
+        default: '1920'
+        type: string
+      height:
+        description: Capture height in pixels (also the Xvfb screen height)
+        required: true
+        default: '1080'
+        type: string
+      idle_seconds:
+        description: Health-check interval
+        required: true
+        default: '5'
+        type: string
+      runner:
+        description: Runner label — ubuntu-26.04 (GitHub-hosted) or self-hosted (your own VPS)
+        required: true
+        default: 'ubuntu-26.04'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hosted-webrtc-stream
+  cancel-in-progress: true
+
+jobs:
+  stream:
+    name: Browser WebRTC stream (Arch + XFCE)
+    runs-on: ${{ inputs.runner || 'ubuntu-26.04' }}
+    timeout-minutes: 350
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pacman -Syu --noconfirm
+          pacman -S --needed --noconfirm python python-pip python-virtualenv git curl ca-certificates sudo pkgconf ffmpeg xorg-server-xvfb xorg-xauth xorg-xhost xorg-xdpyinfo xorg-xwininfo xfce4 xfce4-terminal dbus pipewire pipewire-pulse pipewire-alsa wireplumber alsa-utils mesa mesa-utils vulkan-icd-loader vulkan-tools vulkan-swrast libx11 libxtst xclip
+          python -m venv /opt/webrtc-venv
+          /opt/webrtc-venv/bin/pip install --upgrade pip wheel
+          /opt/webrtc-venv/bin/pip install --only-binary=:all: -r runner/requirements-webrtc.txt
+          /opt/webrtc-venv/bin/python -c 'import av,aiortc; print("PyAV", av.__version__, "aiortc", aiortc.__version__)'
+
+      - name: Start X11 + XFCE + PipeWire
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Run the desktop session as root. This is intentional for this
+          # disposable GitHub-hosted runner and makes the remote X11 session
+          # match the requested root user.
+          STREAM_UID="0"
+          XDG_RUNTIME_DIR="/run/user/0"
+          echo "STREAM_UID=0" >> "$GITHUB_ENV"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          export DISPLAY=:99 XAUTHORITY=/tmp/webrtc.Xauthority
+          export WEBRTC_WIDTH="${{ inputs.width || '1920' }}" WEBRTC_HEIGHT="${{ inputs.height || '1080' }}"
+          echo "WEBRTC_WIDTH=$WEBRTC_WIDTH" >> "$GITHUB_ENV"
+          echo "WEBRTC_HEIGHT=$WEBRTC_HEIGHT" >> "$GITHUB_ENV"
+
+          # Disable xfwm4 compositing before the session starts: with llvmpipe
+          # it burns CPU and adds a frame of latency to the captured stream.
+          install -d "$HOME/.config/xfce4/xfconf/xfce-perchannel-xml"
+          cat > "$HOME/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfwm4" version="1.0">
+            <property name="general" type="empty">
+              <property name="use_compositing" type="bool" value="false"/>
+            </property>
+          </channel>
+          EOF
+
+          touch "$XAUTHORITY"
+          chmod 600 "$XAUTHORITY"
+          Xvfb "$DISPLAY" -screen 0 "${WEBRTC_WIDTH}x${WEBRTC_HEIGHT}x24" -ac +extension GLX +extension RANDR +extension MIT-SHM > "$RUNNER_TEMP/xvfb.log" 2>&1 &
+          for _ in $(seq 1 30); do
+            xdpyinfo -display "$DISPLAY" >/dev/null 2>&1 && break
+            sleep 1
+          done
+          xdpyinfo -display "$DISPLAY" >/dev/null
+          xhost +local: >/dev/null
+          install -d -m 700 "$XDG_RUNTIME_DIR"
+          export XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+          export PIPEWIRE_RUNTIME_DIR="$XDG_RUNTIME_DIR"
+          pipewire >/tmp/pipewire.log 2>&1 &
+          pipewire-pulse >/tmp/pipewire-pulse.log 2>&1 &
+          wireplumber >/tmp/wireplumber.log 2>&1 &
+          sleep 2
+
+          # Create a deterministic virtual Pulse sink. Its monitor is the
+          # WebRTC capture source, so desktop/game audio is independent of
+          # the runner's physical audio hardware.
+          pactl load-module module-null-sink \
+            sink_name=webrtc_sink \
+            sink_properties=device.description=WebRTC-Desktop-Audio \
+            >/tmp/pactl-null-sink-module.txt
+          pactl set-default-sink webrtc_sink
+          pactl set-default-source webrtc_sink.monitor
+          echo "PULSE_SOURCE=webrtc_sink.monitor" >> "$GITHUB_ENV"
+          pactl list short sinks
+          pactl list short sources
+          dbus-run-session -- startxfce4 >/tmp/xfce.log 2>&1 &
+          for _ in $(seq 1 60); do
+            if pgrep -x xfce4-session >/dev/null 2>&1 && pgrep -x xfwm4 >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          pgrep -x xfce4-session >/dev/null
+          pgrep -x xfwm4 >/dev/null
+
+      - name: Preflight X11 capture and desktop rendering
+        shell: bash
+        run: |
+          set -euo pipefail
+          export DISPLAY=:99 XAUTHORITY=/tmp/webrtc.Xauthority
+          export XDG_RUNTIME_DIR="/run/user/$STREAM_UID"
+          export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+          DIAG="$RUNNER_TEMP/webrtc-preflight"
+          mkdir -p "$DIAG"
+          FAIL=0
+
+          report() {
+            printf '%s\n' "$1" | tee -a "$DIAG/summary.txt"
+            printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+          }
+          fail() {
+            report "❌ $1"
+            FAIL=1
+          }
+
+          report '## WebRTC preflight'
+          report "Display: $DISPLAY"
+          report "Resolution: ${WEBRTC_WIDTH}x${WEBRTC_HEIGHT}"
+
+          echo '=== X11 ===' | tee "$DIAG/x11.txt"
+          xdpyinfo -display "$DISPLAY" >> "$DIAG/x11.txt" 2>&1 || fail 'Xvfb/X11 is not responding.'
+          xwininfo -display "$DISPLAY" -root -tree >> "$DIAG/x11.txt" 2>&1 || fail 'X11 root window inspection failed.'
+
+          echo '=== XFCE processes ===' | tee -a "$DIAG/x11.txt"
+          pgrep -a -f 'xfce4-session|xfwm4|xfdesktop|xfsettingsd' >> "$DIAG/x11.txt" 2>&1 || true
+          pgrep -x xfce4-session >/dev/null || fail 'xfce4-session is not running.'
+          pgrep -x xfwm4 >/dev/null || fail 'xfwm4 is not running.'
+
+          env DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
+            xfce4-terminal --title='WEBRTC PREFLIGHT - ROOT X11 CAPTURE OK' --geometry=90x20+120+100 \
+            --command="bash -lc 'printf \"WEBRTC PREFLIGHT\\n\\nX11 capture test: OK\\n1920x1080\\nDISPLAY=$DISPLAY\\n\"; sleep 15'" \
+            > "$DIAG/preflight-terminal.log" 2>&1 &
+          sleep 3
+
+          echo '=== X11 screenshot ===' | tee "$DIAG/capture.txt"
+          ffmpeg -hide_banner -loglevel error \
+            -f x11grab -video_size ${WEBRTC_WIDTH}x${WEBRTC_HEIGHT} -framerate 2 -draw_mouse 0 \
+            -i "$DISPLAY" -frames:v 1 -y "$DIAG/x11-preflight.png" \
+            >> "$DIAG/capture.txt" 2>&1 || fail 'FFmpeg could not capture a frame from X11.'
+
+          echo '=== X11 capture stream ===' | tee -a "$DIAG/capture.txt"
+          ffmpeg -hide_banner -loglevel error \
+            -f x11grab -video_size ${WEBRTC_WIDTH}x${WEBRTC_HEIGHT} -framerate 5 -draw_mouse 0 \
+            -i "$DISPLAY" -t 3 -f null - \
+            >> "$DIAG/capture.txt" 2>&1 || fail 'FFmpeg could not sustain the X11 capture stream.'
+
+          if [ -f "$DIAG/x11-preflight.png" ]; then
+            if /opt/webrtc-venv/bin/python -c 'from PIL import Image,ImageStat; import sys; im=Image.open(sys.argv[1]).convert("RGB"); s=ImageStat.Stat(im); mean=sum(s.mean)/3.0; std=sum(s.stddev)/3.0; px=list(im.resize((320,180)).getdata()); nd=sum(1 for r,g,b in px if max(r,g,b)>18)/len(px); print(f"size={im.width}x{im.height}"); print(f"mean={mean:.2f}"); print(f"stdev={std:.2f}"); print(f"non_dark={nd:.4f}"); ok=mean >= 2.0 and std >= 2.0 and nd >= 0.01; print("FRAME_OK" if ok else "FRAME_INVALID: effectively black/blank"); sys.exit(0 if ok else 1)' "$DIAG/x11-preflight.png" | tee "$DIAG/image-analysis.txt"; then
+              :
+            else
+              fail 'X11 screenshot was black/blank. WebRTC was not started.'
+            fi
+          else
+            fail 'X11 screenshot file was not produced.'
+          fi
+
+          echo '=== PipeWire ===' | tee "$DIAG/pipewire.txt"
+          wpctl status >> "$DIAG/pipewire.txt" 2>&1 || fail 'PipeWire/WirePlumber is not responding.'
+          pactl info >> "$DIAG/pipewire.txt" 2>&1 || true
+
+          echo '=== Graphics ===' | tee "$DIAG/graphics.txt"
+          ls -la /dev/dri >> "$DIAG/graphics.txt" 2>&1 || true
+          glxinfo -B >> "$DIAG/graphics.txt" 2>&1 || true
+          vulkaninfo --summary >> "$DIAG/graphics.txt" 2>&1 || true
+
+          echo '=== Versions ===' | tee "$DIAG/versions.txt"
+          ffmpeg -version | head -n 2 >> "$DIAG/versions.txt"
+          /opt/webrtc-venv/bin/python -c 'import av,aiortc; print("PyAV", av.__version__); print("aiortc", aiortc.__version__)' >> "$DIAG/versions.txt"
+
+          if [ "$FAIL" -ne 0 ]; then
+            report '### ❌ Preflight FAILED'
+            report 'The runner was stopped before WebRTC signaling. Download the `webrtc-preflight` artifact for the exact failing layer.'
+            cat "$DIAG/summary.txt" || true
+            echo '--- X11 ---'; cat "$DIAG/x11.txt" || true
+            echo '--- capture ---'; cat "$DIAG/capture.txt" || true
+            echo '--- image analysis ---'; cat "$DIAG/image-analysis.txt" || true
+            echo '--- pipewire ---'; cat "$DIAG/pipewire.txt" || true
+            exit 1
+          fi
+
+          report '### ✅ Preflight PASSED'
+          report 'X11, XFCE, x11grab, PipeWire and a non-blank desktop frame are healthy.'
+
+      - name: Upload preflight diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webrtc-preflight
+          path: ${{ runner.temp }}/webrtc-preflight/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Start authenticated WebRTC server
+        shell: bash
+        env:
+          WEBRTC_PASSWORD: ${{ secrets.WEBRTC_PASSWORD }}
+          WEBRTC_FPS: ${{ inputs.fps || '30' }}
+          WEBRTC_VIDEO_BITRATE: ${{ inputs.bitrate || '6000000' }}
+          WEBRTC_WIDTH: ${{ inputs.width || '1920' }}
+          WEBRTC_HEIGHT: ${{ inputs.height || '1080' }}
+          WEBRTC_X264_THREADS: '4'
+          WEBRTC_VIDEO_PROGRESS: ${{ runner.temp }}/webrtc-video-progress.log
+          WEBRTC_VIDEO_LOG: ${{ runner.temp }}/webrtc-video-ffmpeg.log
+          WEBRTC_TURN_URL: ${{ secrets.WEBRTC_TURN_URL }}
+          WEBRTC_TURN_USERNAME: ${{ secrets.WEBRTC_TURN_USERNAME }}
+          WEBRTC_TURN_PASSWORD: ${{ secrets.WEBRTC_TURN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$WEBRTC_PASSWORD" || { echo 'Missing repository secret: WEBRTC_PASSWORD'; exit 1; }
+          export DISPLAY=:99 XAUTHORITY=/tmp/webrtc.Xauthority
+          export XDG_RUNTIME_DIR="/run/user/$STREAM_UID"
+          export PULSE_SERVER="unix:$XDG_RUNTIME_DIR/pulse/native"
+          export PULSE_SOURCE="webrtc_sink.monitor"
+          nohup /opt/webrtc-venv/bin/python runner/webrtc_server.py > "$RUNNER_TEMP/webrtc.log" 2>&1 &
+          for _ in $(seq 1 60); do curl -fsS http://127.0.0.1:8092/healthz >/dev/null 2>&1 && break; sleep 1; done
+          if ! curl -fsS http://127.0.0.1:8092/healthz; then cat "$RUNNER_TEMP/webrtc.log"; exit 1; fi
+
+      - name: Start Cloudflare signaling tunnel
+        shell: bash
+        env:
+          WEBRTC_TURN_URL: ${{ secrets.WEBRTC_TURN_URL }}
+          WEBRTC_TURN_USERNAME: ${{ secrets.WEBRTC_TURN_USERNAME }}
+          WEBRTC_TURN_PASSWORD: ${{ secrets.WEBRTC_TURN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          V='2026.9.1'
+          CLOUDFLARED="$RUNNER_TEMP/cloudflared"
+          CLOUDFLARED_LOG="$RUNNER_TEMP/cloudflared.log"
+          curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/$V/cloudflared-linux-amd64" -o "$CLOUDFLARED"
+          chmod +x "$CLOUDFLARED"
+          rm -f "$CLOUDFLARED_LOG"
+          nohup "$CLOUDFLARED" tunnel --no-autoupdate --url http://127.0.0.1:8092 > "$CLOUDFLARED_LOG" 2>&1 &
+          CLOUDFLARED_PID=$!
+
+          URL=''
+          for _ in $(seq 1 90); do
+            URL="$(grep -Eo 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' "$CLOUDFLARED_LOG" | head -n1 || true)"
+            [ -n "$URL" ] && break
+            kill -0 "$CLOUDFLARED_PID" 2>/dev/null || { cat "$CLOUDFLARED_LOG"; exit 1; }
+            sleep 2
+          done
+          [ -n "$URL" ] || { echo 'Timed out waiting for Quick Tunnel URL'; cat "$CLOUDFLARED_LOG"; exit 1; }
+
+          HOST="${URL#https://}"
+          echo "[Cloudflare] Quick Tunnel URL: $URL"
+          echo "[Cloudflare] Host: $HOST"
+          curl -fsS --max-time 5 http://127.0.0.1:8092/healthz; echo
+
+          READY=0
+          LAST_ERROR=''
+          CF_DOH=''
+          GOOGLE_DOH=''
+          for attempt in $(seq 1 30); do
+            echo "[Cloudflare] readiness attempt $attempt/30"
+            LOCAL_IPS="$(getent ahostsv4 "$HOST" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd, - || true)"
+            echo "[DNS] runner resolver A: ${LOCAL_IPS:-not resolved yet}"
+            CF_DOH="$(curl -fsS --max-time 5 -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$HOST&type=A" 2>/dev/null || true)"
+            GOOGLE_DOH="$(curl -fsS --max-time 5 "https://dns.google/resolve?name=$HOST&type=A" 2>/dev/null || true)"
+            CF_IPS="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(",".join(sorted({a["data"] for a in d.get("Answer",[]) if a.get("type")==1 and a.get("data")}))) if sys.argv[1] else ""' "$CF_DOH" 2>/dev/null || true)"
+            GOOGLE_IPS="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(",".join(sorted({a["data"] for a in d.get("Answer",[]) if a.get("type")==1 and a.get("data")}))) if sys.argv[1] else ""' "$GOOGLE_DOH" 2>/dev/null || true)"
+            echo "[DNS] Cloudflare DoH A: ${CF_IPS:-not resolved}"
+            echo "[DNS] Google DoH A: ${GOOGLE_IPS:-not resolved}"
+
+            if curl -fsS --max-time 10 "$URL/healthz" >/tmp/public-health.json 2>/tmp/public-health.err; then
+              echo '[HTTP] normal DNS + HTTPS: READY'
+              cat /tmp/public-health.json; echo
+              READY=1
+              break
+            fi
+            LAST_ERROR="$(cat /tmp/public-health.err 2>/dev/null || true)"
+            echo "[HTTP] normal DNS + HTTPS: not ready (${LAST_ERROR:-unknown error})"
+
+            TEST_IP=''
+            if [ -n "$LOCAL_IPS" ]; then TEST_IP="${LOCAL_IPS%%,*}"; elif [ -n "$CF_IPS" ]; then TEST_IP="${CF_IPS%%,*}"; elif [ -n "$GOOGLE_IPS" ]; then TEST_IP="${GOOGLE_IPS%%,*}"; fi
+            if [ -n "$TEST_IP" ] && curl -fsS --max-time 10 --resolve "$HOST:443:$TEST_IP" "$URL/healthz" >/tmp/public-health-forced.json 2>/tmp/public-health-forced.err; then
+              echo "[HTTP] forced DNS $TEST_IP: READY"
+              cat /tmp/public-health-forced.json; echo
+              READY=1
+              break
+            else
+              echo "[HTTP] forced DNS: not ready ($(cat /tmp/public-health-forced.err 2>/dev/null || true))"
+            fi
+            sleep 2
+          done
+
+          [ "$READY" -eq 1 ] || { echo "Public Quick Tunnel readiness failed: ${LAST_ERROR:-unknown error}"; cat "$CLOUDFLARED_LOG"; exit 1; }
+
+          echo "[Stream] Browser page: https://icy-person.github.io/terminal/stream.html?endpoint=$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]+"/webrtc",safe=""))' "$URL")"
+          echo "[Stream] TURN configured: $([ -n "$WEBRTC_TURN_URL" ] && echo yes || echo no)"
+
+      - name: Keep WebRTC runner alive
+        shell: bash
+        env:
+          IDLE_SECONDS: ${{ inputs.idle_seconds || '5' }}
+        run: |
+          set -euo pipefail
+          while true; do
+            PID="$(pgrep -fo 'runner/webrtc_server.py' || true)"
+            if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
+              echo 'WebRTC server process is no longer running.'
+              cat "$RUNNER_TEMP/webrtc.log" || true
+              exit 1
+            fi
+
+            echo '--- WebRTC live telemetry ---'
+            date -Is
+            ps -o pid,pcpu,pmem,rss,etime,cmd -p "$PID" || true
+            pgrep -af 'ffmpeg.*x11grab' >/tmp/webrtc-ffmpeg-ps.txt 2>/dev/null || true
+            cat /tmp/webrtc-ffmpeg-ps.txt 2>/dev/null || true
+            for F in $(pgrep -f 'ffmpeg.*x11grab' 2>/dev/null || true); do ps -o pid,pcpu,pmem,rss,etime,stat,cmd -p "$F" || true; done
+            if [ -f "$RUNNER_TEMP/webrtc-video-progress.log" ]; then
+              tail -n 12 "$RUNNER_TEMP/webrtc-video-progress.log" || true
+            fi
+            echo '--- input/server tail ---'
+            tail -n 20 "$RUNNER_TEMP/webrtc.log" || true
+            echo '--- x264 ffmpeg tail ---'
+            tail -n 12 "$RUNNER_TEMP/webrtc-video-ffmpeg.log" || true
+
+            sleep "$IDLE_SECONDS"
+          done
