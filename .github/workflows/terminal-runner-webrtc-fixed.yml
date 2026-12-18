@@ -53,6 +53,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Validate WebRTC authentication secret
+        shell: bash
+        env:
+          WEBRTC_PASSWORD: ${{ secrets.WEBRTC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${WEBRTC_PASSWORD:-}" ]]; then
+            echo "::error title=Missing required secret::Add WEBRTC_PASSWORD under Settings > Secrets and variables > Actions > Repository secrets."
+            exit 1
+          fi
+          echo "WebRTC authentication secret is configured."
+
       - name: Install dependencies
         shell: bash
         run: |
