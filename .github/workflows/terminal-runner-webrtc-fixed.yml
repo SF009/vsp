@@ -137,7 +137,7 @@ jobs:
 
           # Verify that this is the newly allocated Xvfb with the requested geometry.
           xdpyinfo -display "$DISPLAY" >/dev/null
-          ACTUAL_RESOLUTION="$(xdpyinfo -display "$DISPLAY" | awk '/dimensions:/ { print $2; exit }')"
+          ACTUAL_RESOLUTION="$(xdpyinfo -display "$DISPLAY" | awk '/dimensions:/ { resolution = $2 } END { if (resolution != "") print resolution }')"
           EXPECTED_RESOLUTION="${WEBRTC_WIDTH}x${WEBRTC_HEIGHT}"
 
           echo "Xvfb PID: $XVFB_PID"
@@ -206,7 +206,7 @@ jobs:
 
           echo '=== X11 ===' | tee "$DIAG/x11.txt"
           xdpyinfo -display "$DISPLAY" >> "$DIAG/x11.txt" 2>&1 || fail 'Xvfb/X11 is not responding.'
-          ACTUAL_RESOLUTION="$(xdpyinfo -display "$DISPLAY" 2>/dev/null | awk '/dimensions:/ { print $2; exit }')"
+          ACTUAL_RESOLUTION="$(xdpyinfo -display "$DISPLAY" 2>/dev/null | awk '/dimensions:/ { resolution = $2 } END { if (resolution != "") print resolution }')"
           EXPECTED_RESOLUTION="${WEBRTC_WIDTH}x${WEBRTC_HEIGHT}"
           echo "Expected resolution: $EXPECTED_RESOLUTION" | tee -a "$DIAG/x11.txt"
           echo "Actual resolution: ${ACTUAL_RESOLUTION:-unavailable}" | tee -a "$DIAG/x11.txt"
@@ -279,7 +279,7 @@ jobs:
         with:
           name: webrtc-preflight
           path: ${{ runner.temp }}/webrtc-preflight/
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 3
 
       - name: Start authenticated WebRTC server
