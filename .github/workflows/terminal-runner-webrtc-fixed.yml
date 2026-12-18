@@ -174,11 +174,16 @@ jobs:
           pactl list short sources
           dbus-run-session -- startxfce4 >/tmp/xfce.log 2>&1 &
           for _ in $(seq 1 60); do
-            if pgrep -x xfce4-session >/dev/null 2>&1 && pgrep -x xfwm4 >/dev/null 2>&1; then break; fi
+            if pgrep -x xfce4-session >/dev/null 2>&1 &&
+               pgrep -x xfwm4 >/dev/null 2>&1 &&
+               pgrep -x xfsettingsd >/dev/null 2>&1; then
+              break
+            fi
             sleep 1
           done
           pgrep -x xfce4-session >/dev/null
           pgrep -x xfwm4 >/dev/null
+          pgrep -x xfsettingsd >/dev/null
 
           # xfsettingsd may restore its fallback 1280x1024 mode when XFCE starts.
           # Re-apply the requested Xvfb framebuffer after the desktop session is ready.
